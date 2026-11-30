@@ -13,6 +13,7 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { Event, Participant, EventSnapshot, RecurringEventTemplate } from '@/types/models';
+import { mergeStoredEventUpdate } from '@/lib/event-delete-guards';
 
 const STORAGE_KEYS = {
   EVENTS: '@gathersync_events',
@@ -33,6 +34,18 @@ function generateId(): string {
  */
 function now(): string {
   return new Date().toISOString();
+}
+
+let eventsMutationQueue: Promise<unknown> = Promise.resolve();
+
+/** Serialize event writes so a pull cannot overwrite a delete that landed mid-update. */
+function enqueueEventMutation<T>(operation: () => Promise<T>): Promise<T> {
+  const run = eventsMutationQueue.then(operation, operation);
+  eventsMutationQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
 }
 
 // ============================================================================
@@ -102,6 +115,10 @@ export class EventsLocalStorage {
    * Add a new event
    */
   async add(eventData: Omit<Event, 'id' | 'createdAt' | 'updatedAt'>): Promise<Event> {
+    return enqueueEventMutation(async () => this.addUnlocked(eventData));
+  }
+
+  private async addUnlocked(eventData: Omit<Event, 'id' | 'createdAt' | 'updatedAt'>): Promise<Event> {
     try {
       console.log('[LocalStorage] Adding new event:', eventData.name);
       
@@ -114,8 +131,8 @@ export class EventsLocalStorage {
         // Ready to sync to cloud
       };
       
-      // Get existing events
-      const events = await this.getAll();
+      // Include soft-deleted events so a new event does not erase deletion tombstones.
+      const events = await this.getAllRaw();
       
       // Add new event
       events.push(event);
@@ -136,6 +153,10 @@ export class EventsLocalStorage {
    * This preserves the cloud event's ID instead of generating a new one
    */
   async addWithId(event: Event): Promise<Event> {
+    return enqueueEventMutation(async () => this.addWithIdUnlocked(event));
+  }
+
+  private async addWithIdUnlocked(event: Event): Promise<Event> {
     try {
       console.log('[LocalStorage] Adding event with existing ID:', event.id);
       
@@ -167,6 +188,10 @@ export class EventsLocalStorage {
    * Update an existing event
    */
   async update(id: string, changes: Partial<Event>): Promise<Event> {
+    return enqueueEventMutation(async () => this.updateUnlocked(id, changes));
+  }
+
+  private async updateUnlocked(id: string, changes: Partial<Event>): Promise<Event> {
     try {
       console.log(`[LocalStorage] Updating event ${id}...`);
       
@@ -179,16 +204,16 @@ export class EventsLocalStorage {
       if (index === -1) {
         throw new Error(`Event ${id} not found`);
       }
-      
-      // Merge changes
-      const updatedEvent: Event = {
-        ...events[index],
+
+      const { event: updatedEvent, keptTombstone } = mergeStoredEventUpdate(events[index], {
         ...changes,
-        id, // Preserve original ID
-        createdAt: events[index].createdAt, // Preserve creation time
-        updatedAt: changes.updatedAt || now(), // Preserve cloud timestamp if syncing, otherwise update
-        // Ready to sync to cloud
-      };
+        updatedAt: changes.updatedAt || now(),
+      });
+
+      if (keptTombstone) {
+        console.log(`[LocalStorage] Kept deletion tombstone for event ${id}`);
+        return updatedEvent;
+      }
       
       // Replace in array
       events[index] = updatedEvent;
@@ -208,6 +233,10 @@ export class EventsLocalStorage {
    * Delete an event (soft delete - marks as deleted)
    */
   async delete(id: string): Promise<void> {
+    return enqueueEventMutation(async () => this.deleteUnlocked(id));
+  }
+
+  private async deleteUnlocked(id: string): Promise<void> {
     try {
       console.log(`[LocalStorage] Soft deleting event ${id}...`);
       
@@ -242,6 +271,10 @@ export class EventsLocalStorage {
    * Add multiple events (for import/sync)
    */
   async addMany(newEvents: Event[]): Promise<void> {
+    return enqueueEventMutation(async () => this.addManyUnlocked(newEvents));
+  }
+
+  private async addManyUnlocked(newEvents: Event[]): Promise<void> {
     try {
       console.log(`[LocalStorage] Adding ${newEvents.length} events...`);
       
@@ -267,6 +300,10 @@ export class EventsLocalStorage {
    * Clear all events (dangerous!)
    */
   async clear(): Promise<void> {
+    return enqueueEventMutation(async () => this.clearUnlocked());
+  }
+
+  private async clearUnlocked(): Promise<void> {
     try {
       console.warn('[LocalStorage] Clearing all events...');
       await AsyncStorage.setItem(STORAGE_KEYS.EVENTS, JSON.stringify([]));
