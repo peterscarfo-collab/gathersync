@@ -348,6 +348,11 @@ export function useEvents() {
 export function useEvent(eventId: string | null) {
   // Get the current user from InstantDB auth
   const { user } = db.useAuth();
+  useSyncExternalStore(
+    subscribePendingDeleteIds,
+    getPendingDeleteVersionSnapshot,
+    getPendingDeleteVersionSnapshot
+  );
   
   // Query single event with participants
   const { data, isLoading, error } = db.useQuery(
@@ -370,6 +375,7 @@ export function useEvent(eventId: string | null) {
     if (!user?.id || !data?.events || data.events.length === 0) return null;
 
     const e = data.events[0];
+    if (pendingDeletedEventIds.has(e.id)) return null;
     if (e.creator?.id !== user.id) return null;
     return {
       id: e.id,
