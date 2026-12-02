@@ -9,6 +9,7 @@
  */
 
 import { describe, it, expect, beforeEach } from 'vitest';
+import { mergeStoredEventUpdate, normalizeEventId, shouldSkipCloudEventForPendingDelete } from '../lib/event-delete-guards';
 import type { Event, Participant } from '@/types/models';
 
 describe('Deletion Tracking', () => {
@@ -104,6 +105,78 @@ describe('Deletion Tracking', () => {
   });
 
   describe('Sync Behavior', () => {
+    it('should normalize delete event IDs and reject non-string handshakes', () => {
+      expect(normalizeEventId(' event-1 ')).toBe('event-1');
+      expect(() => normalizeEventId({ id: 'event-1' })).toThrow(
+        'Expected eventId to be a string, received object'
+      );
+      expect(() => normalizeEventId(['event-1'])).toThrow(
+        'Expected eventId to be a string, received array'
+      );
+    });
+
+    it('should skip cloud events while a delete is pending locally', () => {
+      const pendingDeleteIds = new Set(['event-1']);
+
+      expect(shouldSkipCloudEventForPendingDelete('event-1', pendingDeleteIds)).toBe(true);
+      expect(shouldSkipCloudEventForPendingDelete('event-2', pendingDeleteIds)).toBe(false);
+    });
+
+    it('should keep a newer local tombstone when an older cloud payload clears deletedAt', () => {
+      const stored = {
+        ...mockEvent,
+        deletedAt: '2025-12-25T02:00:00.000Z',
+        updatedAt: '2025-12-25T02:00:00.000Z',
+      };
+      const cloudPayload = {
+        ...mockEvent,
+        deletedAt: undefined,
+        updatedAt: '2025-12-25T01:00:00.000Z',
+      };
+
+      const merged = mergeStoredEventUpdate(stored, cloudPayload);
+
+      expect(merged.keptTombstone).toBe(true);
+      expect(merged.event.deletedAt).toBe('2025-12-25T02:00:00.000Z');
+    });
+
+    it('should allow a newer cloud payload to replace a local tombstone', () => {
+      const stored = {
+        ...mockEvent,
+        deletedAt: '2025-12-25T01:00:00.000Z',
+        updatedAt: '2025-12-25T01:00:00.000Z',
+      };
+      const cloudPayload = {
+        ...mockEvent,
+        name: 'Cloud Name',
+        deletedAt: undefined,
+        updatedAt: '2025-12-25T03:00:00.000Z',
+      };
+
+      const merged = mergeStoredEventUpdate(stored, cloudPayload);
+
+      expect(merged.keptTombstone).toBe(false);
+      expect(merged.event.deletedAt).toBeUndefined();
+      expect(merged.event.name).toBe('Cloud Name');
+    });
+
+    it('should preserve deletedAt when an update does not explicitly clear it', () => {
+      const stored = {
+        ...mockEvent,
+        deletedAt: '2025-12-25T02:00:00.000Z',
+        updatedAt: '2025-12-25T02:00:00.000Z',
+      };
+
+      const merged = mergeStoredEventUpdate(stored, {
+        name: 'Renamed',
+        updatedAt: '2025-12-25T03:00:00.000Z',
+      });
+
+      expect(merged.keptTombstone).toBe(false);
+      expect(merged.event.deletedAt).toBe('2025-12-25T02:00:00.000Z');
+      expect(merged.event.name).toBe('Renamed');
+    });
+
     it('should include deletedAt field when syncing to cloud', () => {
       const deletedEvent = {
         ...mockEvent,
